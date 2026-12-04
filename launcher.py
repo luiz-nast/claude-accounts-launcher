@@ -19,6 +19,8 @@ LOGIN_WARNING = ("Entre só com \"Continuar com Google\" e escolha a conta certa
                  "Não use login por e-mail: esse link pode cair na janela de outra conta e trocar a conta dela.\n\n"
                  "Deixe o Contas Claude aberto até terminar o login. Enquanto isso, o retorno do navegador "
                  "vai só para esta janela nova.")
+COPIED_SESSIONS = ("As sessões que esta conta já tinha em outro perfil do Claude foram copiadas para esta janela. "
+                   "Feche a janela dela e abra de novo pelo Contas Claude para vê-las.")
 WRONG_ACCOUNT = ("A janela nova entrou numa conta diferente da esperada. Saia da conta nela "
                  "e entre de novo com a conta certa.")
 LINK_TYPE = "x-scheme-handler/claude"
@@ -194,22 +196,33 @@ def detect_accounts(home=HOME):
 
 def copy_setup(account, dest, home=HOME):
     """Copia para dest as sessões desta conta (ACCOUNT_DIRS/<conta>) e o skills-plugin, vindos de outro perfil
-    do Desktop. Só copia o que ainda não existe em dest; a origem não é alterada. Devolve a pasta de origem ou None."""
+    do Desktop. Junta arquivo por arquivo: o que já existe em dest fica como está, e uma sessão que foi apagada
+    em dest (marca deleted_<id>) não volta. A origem não é alterada. Devolve quantos arquivos copiou."""
+    copied = []
+
+    def copy_missing(s, t):
+        name = os.path.basename(t)
+        gone = name.startswith("local_") and os.path.lexists(
+            os.path.join(os.path.dirname(t), "deleted_" + name[len("local_"):].removesuffix(".json")))
+        if not os.path.lexists(t) and not gone:
+            shutil.copy2(s, t)
+            copied.append(t)
+
     for p in desktop_profiles(home):
         src = p["dir"]
         if src == dest or not any(os.path.isdir(os.path.join(src, d, account)) for d in ACCOUNT_DIRS):
             continue
         for rel in [os.path.join(d, account) for d in ACCOUNT_DIRS] + list(SHARED_SETUP):
             s, t = os.path.join(src, rel), os.path.join(dest, rel)
-            if os.path.lexists(t) or not os.path.exists(s):
+            if not os.path.exists(s):
                 continue
             os.makedirs(os.path.dirname(t), exist_ok=True)
             if os.path.isdir(s):
-                shutil.copytree(s, t, symlinks=True)
+                shutil.copytree(s, t, symlinks=True, dirs_exist_ok=True, copy_function=copy_missing)
             else:
-                shutil.copy2(s, t)
-        return src
-    return None
+                copy_missing(s, t)
+        break
+    return len(copied)
 
 
 def slugify(name):
@@ -584,9 +597,18 @@ class App:
         if got or time.time() > r["until"] or (r["seen"] and not running):
             self.stop_routing()
             self.render()
-            want = saved_profiles(self.home).get(os.path.basename(r["profile"]), {}).get("account")
+            base = os.path.basename(r["profile"])
+            meta = saved_profiles(self.home).get(base, {})
+            want = meta.get("account")
             if got and want and got != want:
                 messagebox.showwarning(TITLE, WRONG_ACCOUNT, parent=self.root)
+            elif got and not want:  # "Adicionar conta" não sabia a conta: agora sabe, e traz as sessões dela
+                try:
+                    save_profile(base, meta.get("name") or base, got, self.home, meta.get("code"))
+                except ValueError:
+                    pass
+                if copy_setup(got, r["profile"], self.home):
+                    messagebox.showinfo(TITLE, COPIED_SESSIONS, parent=self.root)
             return
         if claude_lines(mime_entries(self.home)) != claude_lines(r["mime"]):
             set_mime_entries(r["mime"], self.home)  # o Claude Desktop se registra de novo como padrão ao abrir

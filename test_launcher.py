@@ -139,6 +139,20 @@ class DetectAccounts(unittest.TestCase):
             self.assertEqual(rows["Conta A"]["code"], os.path.join(home, ".claude"))  # pareia antes do login
             self.assertEqual(len(rows), 2)
 
+    def test_copy_merges_into_a_folder_the_app_already_made(self):
+        with tempfile.TemporaryDirectory() as home:
+            main = os.path.join(home, ".config", "Claude")
+            for n in ("1", "2", "3"):
+                write_json(os.path.join(main, "claude-code-sessions", "u1", "org", f"local_{n}.json"), {"n": n})
+            dest = os.path.join(home, ".config", "Claude-a")
+            org = os.path.join(dest, "claude-code-sessions", "u1", "org")
+            write_json(os.path.join(org, "local_1.json"), {"n": "meu"})  # já existe: fica
+            open(os.path.join(org, "deleted_2"), "w").close()  # apagada nesta janela: não volta
+
+            self.assertEqual(launcher.copy_setup("u1", dest, home), 1)
+            self.assertEqual(sorted(os.listdir(org)), ["deleted_2", "local_1.json", "local_3.json"])
+            self.assertEqual(launcher.read_json(os.path.join(org, "local_1.json")), {"n": "meu"})
+
     def test_oauth_account_that_is_not_a_dict_is_ignored(self):
         with tempfile.TemporaryDirectory() as home:
             os.makedirs(os.path.join(home, ".claude"))
@@ -355,6 +369,28 @@ class Main(FakeSystem):
             self.run_restore(home)
             self.assertEqual(self.mimeapps(home), MIMEAPPS)
             self.assertFalse(os.path.exists(launcher.restore_entry(home)))
+
+
+class LoginOfANewAccount(FakeSystem):
+    def test_profile_from_add_account_gets_the_account_and_its_sessions(self):
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(launcher, "is_running", lambda p: True), \
+                mock.patch.object(launcher, "messagebox", mock.Mock(), create=True) as box:
+            self.mimeapps(home, MIMEAPPS)
+            write_json(os.path.join(home, ".config", "Claude", "claude-code-sessions", "u3", "org", "local_9.json"), {})
+            profile = launcher.create_profile("Nova", None, home)
+            app = launcher.App.__new__(launcher.App)
+            app.home, app.exe, app.root, app.render = home, ["/usr/bin/claude-desktop"], mock.Mock(), mock.Mock()
+            app.routing = {"profile": profile, "seen": False, "until": launcher.time.time() + 60,
+                           "mime": launcher.take_links(app.exe, profile, home)}
+            os.makedirs(os.path.join(profile, "claude-code-sessions", "u3", "org"))  # o app cria vazia ao logar
+            write_json(os.path.join(profile, "config.json"), {"lastKnownAccountUuid": "u3"})
+
+            app.keep_routing()
+
+            self.assertEqual(launcher.saved_profiles(home)["Claude-Nova"]["account"], "u3")
+            self.assertTrue(os.path.exists(os.path.join(profile, "claude-code-sessions", "u3", "org", "local_9.json")))
+            box.showinfo.assert_called_once()
 
 
 class Lock(unittest.TestCase):
