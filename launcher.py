@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -20,7 +21,7 @@ LOGIN_WARNING = ("Entre só com \"Continuar com Google\" e escolha a conta certa
                  "Deixe o Contas Claude aberto até terminar o login. Enquanto isso, o retorno do navegador "
                  "vai só para esta janela nova.")
 COPIED_SESSIONS = ("As sessões que esta conta já tinha em outro perfil do Claude foram copiadas para esta janela. "
-                   "Feche a janela dela e abra de novo pelo Contas Claude para vê-las.")
+                   "Para vê-las, saia dela com Ctrl+Q (o X só esconde a janela) e abra de novo pelo Contas Claude.")
 WRONG_ACCOUNT = ("A janela nova entrou numa conta diferente da esperada. Saia da conta nela "
                  "e entre de novo com a conta certa.")
 LINK_TYPE = "x-scheme-handler/claude"
@@ -249,11 +250,23 @@ def create_profile(name, account=None, home=HOME, code=None):
 
 
 def is_running(profile_dir):
-    """O Electron mantém SingletonLock -> 'host-pid' na pasta do perfil enquanto o app está aberto."""
+    """O Electron mantém SingletonLock -> 'host-pid' na pasta do perfil; confere que o pid é o processo principal deste perfil."""
     try:
-        pid = int(os.readlink(os.path.join(profile_dir, "SingletonLock")).rsplit("-", 1)[1])
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return b"claude" in f.read().lower()
+        host, pid = os.readlink(os.path.join(profile_dir, "SingletonLock")).rsplit("-", 1)
+        if host != socket.gethostname():
+            return False
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            # o Chromium regrava o cmdline do processo como um texto só, com os args separados por espaço
+            cmd = os.fsdecode(f.read().rstrip(b"\0").replace(b"\0", b" "))
+        if " --type=" in cmd:  # renderer ou outro ajudante, não o processo principal
+            return False
+        head = cmd.split(" -", 1)[0].lower()  # executável (num AppImage, o caminho da montagem leva o nome)
+        if "claude" not in head or os.path.basename(head) == "claude":  # "claude" puro é o Claude Code (CLI)
+            return False
+        given = re.findall(r"--user-data-dir=(.+?)(?= -|$)", cmd)
+        if given:
+            return os.path.realpath(given[-1]) == os.path.realpath(profile_dir)
+        return os.path.basename(os.path.realpath(profile_dir)) == "Claude"
     except (OSError, ValueError, IndexError):
         return False
 
@@ -566,18 +579,13 @@ class App:
                    state="normal" if row["code"] else "disabled").pack(side="left", padx=(8, 0))
 
     def open_desktop(self, profile_dir):
-        first_login = not logged_account(profile_dir)
-        running = is_running(profile_dir)
-        if running and not first_login:
-            messagebox.showinfo(TITLE, "O Claude Desktop desta conta já está aberto.", parent=self.root)
-            return
-        if first_login:
+        if not logged_account(profile_dir):
             # antes de abrir, para o retorno não cair em outra janela; se ela já está aberta com o login
             # pela metade, volta a mandar o retorno do navegador para ela
             messagebox.showinfo(TITLE, LOGIN_WARNING, parent=self.root)
             self.route_login(profile_dir)
-        if not running:
-            launch(self.exe + ["--user-data-dir=" + profile_dir])
+        # Já aberta, até escondida pelo X: o Electron entrega ao processo que já roda, que mostra a janela; o novo sai.
+        launch(self.exe + ["--user-data-dir=" + profile_dir])
 
     def route_login(self, profile_dir):
         """Até o login terminar, manda o retorno do navegador (links claude://) só para este perfil."""

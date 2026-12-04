@@ -1,5 +1,6 @@
 import os
 import runpy
+import socket
 import subprocess
 import sys
 import tempfile
@@ -413,6 +414,89 @@ class Launch(unittest.TestCase):
         env = popen.call_args.kwargs["env"]
         self.assertEqual(env["KEEP"], "1")
         self.assertFalse([k for k in env if k.startswith(("CLAUDE", "ANTHROPIC"))])
+
+
+class Running(unittest.TestCase):
+    def spawn(self, argv0="claude-desktop", extra=(), lock_host=None, lock=True):
+        proc = subprocess.Popen([argv0, "-c", "import time; time.sleep(30)", *extra], executable=sys.executable)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        profile = os.path.join(tmp.name, "Claude")
+        os.makedirs(profile)
+        if lock:
+            os.symlink(f"{lock_host or socket.gethostname()}-{proc.pid}", os.path.join(profile, "SingletonLock"))
+        return profile
+
+    def test_true_default_profile(self):
+        self.assertTrue(launcher.is_running(self.spawn()))
+
+    def test_explicit_profile(self):
+        with tempfile.TemporaryDirectory() as d:
+            profile = os.path.join(d, "Claude-x")
+            os.makedirs(profile)
+            proc = subprocess.Popen(["claude-desktop", "-c", "import time; time.sleep(30)", "--user-data-dir=" + profile],
+                                    executable=sys.executable)
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            os.symlink(f"{socket.gethostname()}-{proc.pid}", os.path.join(profile, "SingletonLock"))
+            self.assertTrue(launcher.is_running(profile))
+
+    def test_joined_cmdline(self):
+        with tempfile.TemporaryDirectory() as d:
+            profile = os.path.join(d, "Claude-x")
+            os.makedirs(profile)
+            proc = subprocess.Popen(["claude-desktop --user-data-dir=" + profile, "-c", "import time; time.sleep(30)"],
+                                    executable=sys.executable)
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            os.symlink(f"{socket.gethostname()}-{proc.pid}", os.path.join(profile, "SingletonLock"))
+            self.assertTrue(launcher.is_running(profile))
+            other = os.path.join(d, "Claude-y")
+            os.makedirs(other)
+            os.symlink(f"{socket.gethostname()}-{proc.pid}", os.path.join(other, "SingletonLock"))
+            self.assertFalse(launcher.is_running(other))
+
+    def test_appimage_with_electron_binary(self):
+        with tempfile.TemporaryDirectory() as d:
+            profile = os.path.join(d, "Claude-x")
+            os.makedirs(profile)
+            argv0 = "/tmp/.mount_ClaudeAb/electron /tmp/.mount_ClaudeAb/app.asar --user-data-dir=" + profile
+            proc = subprocess.Popen([argv0, "-c", "import time; time.sleep(30)"], executable=sys.executable)
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            os.symlink(f"{socket.gethostname()}-{proc.pid}", os.path.join(profile, "SingletonLock"))
+            self.assertTrue(launcher.is_running(profile))
+
+    def test_false_other_host(self):
+        self.assertFalse(launcher.is_running(self.spawn(lock_host="outra-maquina")))
+
+    def test_false_helper_process(self):
+        self.assertFalse(launcher.is_running(self.spawn(extra=["--type=renderer"])))
+
+    def test_false_other_user_data_dir(self):
+        self.assertFalse(launcher.is_running(self.spawn(extra=["--user-data-dir=/nao/existe"])))
+
+    def test_false_cli(self):
+        self.assertFalse(launcher.is_running(self.spawn(argv0="claude")))
+
+    def test_false_without_lock(self):
+        self.assertFalse(launcher.is_running(self.spawn(lock=False)))
+
+
+class OpenDesktop(unittest.TestCase):
+    def test_launches_even_if_running(self):
+        app = launcher.App.__new__(launcher.App)
+        app.exe = ["/usr/bin/claude-desktop"]
+        app.root = mock.Mock()
+        with mock.patch.object(launcher, "logged_account", return_value="u1"), \
+                mock.patch.object(launcher, "is_running", return_value=True), \
+                mock.patch.object(launcher, "launch") as launch, \
+                mock.patch.object(launcher, "messagebox", create=True) as box:
+            app.open_desktop("/p/Claude-x")
+        launch.assert_called_once_with(["/usr/bin/claude-desktop", "--user-data-dir=/p/Claude-x"])
+        box.showinfo.assert_not_called()
 
 
 if __name__ == "__main__":
